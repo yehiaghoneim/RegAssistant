@@ -19,16 +19,16 @@ using UglyToad.PdfPig;
 //    "dump"  = اطبع أعلى 10 مرشحين لكل سؤال            (لبناء مفتاح الإجابة)
 //    "test"  = شغّل الاختبار الكامل                     (~دقيقتين)
 // ============================================================
-const string Run = "test";
+const string Run = "index";
 
 // ==================== الإعدادات ====================
-const string PdfPath = @"C:\Users\y.ghoniem.v\Downloads\labor-law.pdf";
+const string PdfPath = @"C:\Users\y.ghoniem.v\Downloads\نظام-الإقامة-والتعديلات-الصادرة-عليه1.pdf";
 
 const string ConnString =
     @"Server=localhost;Database=RegAssistant;Trusted_Connection=True;TrustServerCertificate=True;";
 
-const string Corpus = "نظام العمل السعودي";
-const string DocName = "labor-law.pdf";
+const string Corpus = "نظام الاقامة السعودي";
+const string DocName = "نظام-الإقامة-والتعديلات-الصادرة-عليه1.pdf";
 const string EmbedModel = "voyage-4";
 
 const int BatchSize = 8;        // الحساب المجاني: 10K توكن/دقيقة
@@ -57,7 +57,9 @@ const string SystemPrompt = """
 
 answered = false يعني لم تجد الإجابة في المقتطفات. عندها اترك answer فارغًا واشرح في reason.
 """;
-
+using var pdf = PdfDocument.Open(@"C:\Users\y.ghoniem.v\Downloads\نظام-الإقامة-والتعديلات-الصادرة-عليه1.pdf");
+var first = Clean(pdf.GetPage(2).Text);
+File.WriteAllText("probe-iqama.txt", first[..Math.Min(500, first.Length)], Encoding.UTF8);
 Console.OutputEncoding = Encoding.UTF8;
 
 var voyageKey = Environment.GetEnvironmentVariable("VOYAGE_API_KEY")
@@ -210,7 +212,7 @@ var testSet = new (string Q, string[]? Expected)[]
 // ============================================================
 if (Run == "index")
 {
-    using var pdf = PdfDocument.Open(PdfPath);
+    //using var pdf = PdfDocument.Open(PdfPath);
     Console.WriteLine($"عدد الصفحات: {pdf.NumberOfPages}");
 
     var full = new StringBuilder();
