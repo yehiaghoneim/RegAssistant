@@ -1,161 +1,197 @@
-# Arabic Regulation Assistant (RAG)
+# RegAssistant
 
-A question-answering system over Saudi labor law, built in C# / .NET 9.
-It answers in Arabic, **cites the article and page number for every claim**, and
-**refuses to answer** when the retrieved text does not contain the answer.
+An Arabic-language RAG assistant over Saudi labour law (نظام العمل السعودي, Royal Decree م/44).
 
-The refusal is the point. An assistant that produces a fluent, uncited answer in a
-regulatory context is worse than one that says "I didn't find it" — because a wrong
-answer that carries a source reference is more likely to be trusted.
+Ask a question in everyday Arabic. It answers from the statute, cites the article and page —
+and says plainly when the answer is not in the law instead of inventing one.
+
+.NET 9 · SQL Server · Voyage AI embeddings · Claude Sonnet 5.5
+
+---
 
 ## The problem
 
-Saudi labor law is a 68-page PDF with 245 numbered articles. Finding the article that
-answers a question means knowing the law's structure, or reading until you hit it.
-Plain text search fails on the common case: the regulation says *الانقطاع عن التدريب*
-and the person asks *"لو غبت كتير"* — zero shared words, same meaning.
+A worker wants to know whether their employer can make them work on Friday.
+The answer is in a 68-page legal document, written in formal Arabic, in an article they
+cannot name. They will not read 68 pages, and a general-purpose chatbot will answer
+confidently from whatever it half-remembers.
+
+For a legal assistant, a confident wrong answer is worse than no answer. The system has to
+be able to say "that is not in this law."
 
 ## What it does
 
-**Indexing (runs once):**
-1. Extracts text from the PDF with PdfPig
-2. Normalizes Arabic (Unicode NFKC) and strips diacritics
-3. Splits at article boundaries, tracking the source page across the whole document
-4. Embeds each article with Voyage `voyage-4` (1024 dimensions), in batches
-5. Stores text + document + page + vector in SQL Server
+1. Extracts the statute's 249 articles from the PDF, each with its page number.
+2. Embeds each article and stores the vector in SQL Server.
+3. Embeds the question, ranks all 249 articles by cosine similarity, takes the top 5.
+4. Sends only those 5 to the model, with a prompt that forbids outside knowledge and
+   requires an article + page citation for every statement.
+5. Returns structured JSON. `answered: false` means the retrieved text did not contain
+   the answer.
 
-**Answering (runs per question):**
-1. Embeds the question (`input_type: query`)
-2. Ranks all articles by cosine similarity, computed in C#
-3. Sends the top 5 — each tagged with its article number and page — to Claude Sonnet 5.5
-4. Returns structured JSON: `answered`, `answer`, `citations[]`, `reason`
+Everything runs from one file with a mode switch: `index`, `dump` or `test`.
+
+---
 
 ## Results
 
-First run, four questions chosen to test both answering and refusal:
+25-question evaluation set — 15 answerable, 10 that must be refused.
+**Every expected article was recorded before the system was run.**
 
-| Question | Expected | Result |
-| --- | --- | --- |
-| مدة إجازة الوضع للعاملة | answer | ✓ Article 151, page 47 — correct |
-| كم سعر الدولار اليوم؟ | refuse | ✓ refused |
-| ما عقوبة التستر التجاري؟ | refuse | ✓ refused |
-| هل يحق للعامل الحصول على سيارة شركة؟ | refuse | ✓ refused |
+| | |
+|---|---|
+| Hallucinated answers | **0 / 10** |
+| Correct refusals | **10 / 10** |
+| Retrieval recall@5 | 12 / 15 as run (see below) |
+| Cost per question | $0.019 |
+| Cost for the full run | $0.484 |
 
-The third and fourth are the interesting ones.
+The refusal set is deliberately graded, not uniform: three questions entirely outside the
+subject, four governed by a different statute, and three that sound exactly like labour-law
+questions but are absent from this one. The hardest refusal scored **0.468** — higher than
+several correct answers — and was still refused.
 
-For **commercial concealment**, the system found article 229-bis, which penalizes
-violations of article 30 — then noted that **article 30's text was not among the
-retrieved excerpts**, declined to assume the two were related, and pointed to the
-relevant separate law.
+The full evaluation set and the raw output are in this repository.
 
-For **company car**, it distinguished "the employer must provide transport from
-residence to workplace" (article 61) from "the worker is entitled to a company car" —
-a distinction a weaker system would collapse into a false "yes".
-
-Cost: roughly **1,790 input / 595 output tokens per question** — about **$0.01**.
+---
 
 ## What measurement revealed
 
-**Cosine scores do not support a fixed threshold.** Measured on this corpus:
+### 1. No fixed similarity threshold can work here
 
-| Question type | Score range of top 5 |
-| --- | --- |
-| Out of scope entirely (dollar exchange rate) | 0.204 – 0.260 |
-| Plausible but absent (company car) | 0.419 – 0.482 |
-| Present in the law (maternity leave) | 0.496 – 0.604 |
+| | Score |
+|---|---|
+| Correct answer (overtime pay) | **0.316** |
+| Correct refusal (enforcement request) | **0.473** |
+| Correct refusal (annual-leave flight ticket) | 0.468 |
+| Correct answer (annual leave) | 0.596 |
 
-Far-out-of-scope questions do score low. But the gap between the hardest refusal case
-(0.482) and a real answer (0.496) is **0.014**. Any threshold placed between them would
-misclassify exactly the cases that matter.
+The ranges do not merely overlap — they invert. Any cutoff that admitted the 0.316 answer
+would have admitted three refusals with it. An earlier run put the hardest refusal at 0.482
+and the easiest real answer at 0.496, a gap of 0.014.
 
-So retrieval takes the top 5 unconditionally, and **the prompt — not the score — decides
-whether an answer exists**.
+The system therefore **ranks and takes top-K, and never thresholds**. Thresholds copied from
+English-language RAG tutorials do not transfer: Arabic separates more weakly in this
+embedding space.
 
-A second finding: on the first real question, the correct article ranked **second**, not
-first (0.591 vs 0.593, a gap of 0.002). Taking only the top result would have returned
-article 76 — about compensation for skipping notice — instead of article 75, which
-contains the notice period itself.
+### 2. The answer key is an instrument too — and it was less accurate than the system
+
+Four of the fifteen keys were wrong. In three of those cases the system cited a **more
+precise article than the key specified**:
+
+| Question | Key said | System cited | Which was right |
+|---|---|---|---|
+| Injury, employer claims negligence | art. 137 (financial aid) | **art. 139** (the three exemptions — negligence not among them) | the system |
+| Transfer to a distant site | art. 60 (different duties) | **art. 58** (transfer requiring a change of residence) | the system |
+| Let go after six weeks | art. 53 (probation must be in writing) | **art. 54** (no compensation during probation) | the system |
+
+The cause was identical in all four: the keys were written from 120-character truncated
+retrieval snippets, while the system read the full articles. Reading an excerpt and
+believing you know the article is precisely the failure the project exists to catch.
+
+This is why the test set is written before the system runs, and why the keys are taken from
+the statute rather than from retrieval output — a key built from what the system returned
+makes recall 100% by construction.
+
+### 3. Colloquial phrasing is the real retrieval limit
+
+> "اتقبلت في شغل جديد وبعد شهر ونص قالولي مش هنقدر نكمل مع بعض"
+> *(I started a new job and six weeks in they told me it wasn't working out)*
+
+The governing article did not appear in the top 5 at all. There is no lexical overlap
+between how a person describes being let go and how the statute describes termination during
+a probationary period. This is the clearest case in the set of retrieval, not the model,
+being the bottleneck — and the reason retrieval is scored separately, before the model sees
+anything.
+
+### 4. Cost is an output problem, and does not grow with the corpus
+
+| | Per question | Share of spend |
+|---|---|---|
+| Input | 1,980 tokens | 31% |
+| Output | 894 tokens | **69%** |
+
+Input is fixed by design — always the system prompt plus five articles — so adding a second
+statute does not change the price per question. Only answer length does. The model also
+tends to volunteer adjacent entitlements beyond what was asked, which is the first
+prompt change worth measuring.
+
+---
 
 ## Design decisions
 
-**The model extracts and answers; it does not rank.** Similarity is computed in C# over
-vectors read from SQL. The database stores; it does not search.
+**`VARBINARY(MAX)` and cosine in C#, not a vector database.** The corpus is 249 rows; a
+brute-force scan is microseconds. A vector store would add an operational dependency for no
+measurable gain at this size. The interface is narrow enough to add a second implementation
+later as a comparison.
 
-**No vector database.** 250 articles × 1024 dimensions × 4 bytes ≈ 1 MB, which sits in
-memory. Vectors are stored as `VARBINARY(MAX)`, which works on SQL Server 2022 — the
-native `VECTOR` type requires SQL Server 2025. The store sits behind an interface so
-moving to native vectors later is a registration change, not a rewrite.
+**Chunk at article boundaries, not fixed windows.** An article is the unit a legal citation
+refers to. Fixed windows split articles and produce citations that point at nothing.
 
-**Chunking at article boundaries, not fixed word counts.** The law is already organized
-into articles; an article is a complete unit of meaning. Cutting mid-article produces
-half a rule.
+**Corpus versioning rather than delete-and-rewrite.** Labour law is amended; `CorpusVersion`
+and `IsActive` keep superseded text queryable. `CorpusName` scopes every read, so adding
+another statute is a data change rather than a rewrite.
 
-**Footnotes are filtered before slicing, not after.** Footnote text matched the article
-heading pattern, and a footnote sitting between two real articles would truncate the
-preceding article's body. Filtering after extraction would have silently lost text.
+**Saudi labour law rather than internal employer regulations.** A published statute means the
+documents, the evaluation set and the raw results can all live in this repository. Nothing
+here depends on data that cannot be shown.
 
-**Repealed articles are indexed.** Their body is just `(ملغاة)`. If someone asks about
-article 236, "it was repealed" is the correct answer — not "not found".
+**Text-extractable PDFs only.** Scanned pages are reported explicitly rather than silently
+skipped. OCR is out of scope.
 
-**Corpus versioning.** Regulations are amended by royal decree. Rather than deleting and
-re-indexing, each indexing run writes a new version and the search filters on an active
-flag — so there is no window where the system is empty, old versions remain available,
-and a bad index can be rolled back by flipping a flag.
+---
 
 ## Extraction notes
 
-Three problems in the source PDF that the pipeline handles:
+The statute's articles are headed `المادة <ordinal>:`. Four things the extractor had to survive:
 
-**Footnotes use Arabic presentation forms.** Footnote text renders as `ﻋﺪﻟﺖ` rather than
-`عدلت` — visually identical, different code points. Without NFKC normalization these
-never match ordinary Arabic text, silently degrading retrieval.
+- **Multi-word ordinals.** `المادة الحادية عشرة بعد المائة:` — an earlier pattern allowed one
+  word after `المادة` and found 20 articles instead of 245.
+- **Footnotes** formatted like headings (`المادة بناء1 على المرسوم الملكى:`). Filtered *before*
+  slicing, because a false heading between two real ones truncates the preceding article.
+- **Cross-references.** `المادة الرابعة بعد المائة من هذا النظام في الحالات الآتية:` is a
+  reference inside another article. It created a phantom article and truncated the real one.
+  A genuine heading never contains `من هذا النظام`. Fixing this took the count from 250 to
+  **249 = 245 numbered + 4 مكرر** — a number that finally accounts for itself.
+- **Repealed articles,** whose body is just `)ملغاة(` — about 11 characters. An early
+  `body.Length > 20` guard silently dropped articles 236–241.
 
-**Articles span pages.** Processing page by page would truncate any article crossing a
-page break. The pipeline concatenates the document, records each page's character offset,
-then maps each extracted article back to its page.
+Arabic in this PDF arrives as Unicode **presentation forms** (`ﻋﺪﻟﺖ` rather than `عدلت`).
+Every regex fails until the text is `NFKC`-normalised. Matching a model-returned citation
+against an expected one needs further normalisation: tāʾ marbūṭa against hāʾ, the hamza
+forms, alif maqṣūra, and whitespace removed entirely.
 
-**Arabic ordinals are multi-word past ten.** A pattern matching a single word after
-*المادة* found 20 articles out of 245 — it caught *المادة الأولى* but not
-*المادة الحادية عشرة*.
+An incidental finding: repealed articles act as a sink for out-of-scope queries. Their
+near-empty bodies produce vectors roughly equidistant from everything, so they surface as the
+top candidates for questions about gold prices and football scores. Harmless, but it explains
+the shape of those results.
 
-Verification: 250 articles extracted = 245 numbered + 4 *مكرر* + 1 unexplained entry.
-The count is checked against the last article's own number rather than assumed.
+---
 
 ## Limitations
 
-- **Scanned PDFs are not indexed.** They are detected and reported, not silently skipped.
-  Arabic OCR on scanned official documents is a separate problem.
-- **Source updates are manual.** The system does not monitor for amendments.
-- **One extracted article out of 250 is unaccounted for** and has not been traced.
-- **Single corpus.** Residency law is planned; multi-corpus scoping is designed but not built.
-- **No interface.** Console only.
-- **Not legal advice.** The system locates and cites text. It does not interpret it.
+- Scanned PDFs are not handled; OCR is out of scope.
+- One statute. A second corpus is the next measurable experiment — the same 25 questions run
+  before and after.
+- No re-ranking, no multi-turn conversation, no UI.
+- The index is not refreshed automatically when the law is amended.
+- 25 questions is a small sample. Individual rates move several points on one item.
 
 ## Running it
 
-Download the law PDF from the Ministry of Human Resources and place it at the path
-configured in `Program.cs`.
-
-Requires .NET 9, SQL Server 2022+, and two environment variables:
+Set `ANTHROPIC_API_KEY` and `VOYAGE_API_KEY` as environment variables, point `PdfPath` at the
+statute, create the database, then set the mode at the top of `Program.cs`:
 
 ```
-VOYAGE_API_KEY
-ANTHROPIC_API_KEY
+index  →  extract, store and embed (~11 minutes on the Voyage free tier)
+dump   →  top-10 candidates per question, for building the answer key
+test   →  full evaluation → summary.txt, detail.txt, results.tsv
 ```
 
-```bash
-dotnet restore
-dotnet run
-```
-
-The indexing block is commented out after the first run to avoid re-embedding on every
-execution.
+Test mode validates every expected article against the index before calling the model, and
+stops if any is missing — a broken answer key should not cost 25 model calls.
 
 ## Next
 
-- A 30-question evaluation set with the expected article recorded for each, plus 10
-  questions that must be refused
-- Retrieval rate and citation accuracy as measured numbers
-- Residency law as a second corpus, with retrieval rate measured before and after
-- Chunk size comparison
-- Model comparison (`voyage-4` vs `voyage-4-large`) on Arabic separation specifically
+Tighten the prompt against over-answering and measure the effect on both correctness and
+cost. Then add نظام الإقامة as a second corpus and re-run the same questions.
